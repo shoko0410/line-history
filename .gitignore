@@ -1,0 +1,13 @@
+# Publish only application sources, tests, and build/dependency configuration.
+/*
+!/.gitignore
+!/line_history_backend.py
+!/line_history_gui.py
+!/line_history_lifecycle.py
+!/test_line_chat_list.py
+!/test_line_find.py
+!/test_line_layout.py
+!/test_line_lifecycle.py
+!/test_line_receipts.py
+!/LineHistory.spec
+!/requirements.txt
