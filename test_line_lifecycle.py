@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from line_history_backend import LineHistory
 from line_history_gui import HistoryWindow
-from line_history_lifecycle import TargetLease, reject_existing_agent
+from line_history_lifecycle import TargetLease, process_image_path, reject_existing_agent
 
 
 class BackendShutdownTests(unittest.TestCase):
@@ -64,6 +64,12 @@ class BackendShutdownTests(unittest.TestCase):
         with self.assertRaises(OSError):
             reject_existing_agent(0)
 
+    def test_target_image_path_is_resolved_without_injection(self):
+        from pathlib import Path
+        self.assertTrue(Path(process_image_path(os.getpid())).is_file())
+        with self.assertRaises(OSError):
+            process_image_path(0)
+
     def test_old_runtime_rejected_before_attach(self):
         backend = LineHistory()
         with patch('line_history_backend.frida.__version__', '17.9.10'), \
@@ -71,6 +77,23 @@ class BackendShutdownTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '17.30.1'):
                 backend.connect()
             device.assert_not_called()
+
+    def test_lightweight_process_lookup_still_rejects_unsupported_image(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / 'LINE.exe'
+            image.write_bytes(b'unsupported executable')
+            device = Mock()
+            device.enumerate_processes.return_value = [SimpleNamespace(name='LINE.exe', pid=123)]
+            with patch('line_history_backend.frida.get_local_device', return_value=device), \
+                 patch('line_history_backend.frida.__version__', '17.30.1'), \
+                 patch('line_history_backend.process_image_path', return_value=str(image)):
+                with self.assertRaisesRegex(RuntimeError, '지원되지 않는 LINE 버전'):
+                    LineHistory().connect()
+            device.enumerate_processes.assert_called_once_with()
+            device.attach.assert_not_called()
 
 
 class WindowShutdownTests(unittest.TestCase):

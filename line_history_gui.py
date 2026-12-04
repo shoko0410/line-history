@@ -5,12 +5,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html import escape
 import sys
+from time import perf_counter
 from urllib.parse import quote, unquote
 
 import frida
 
 from PySide6.QtCore import QAbstractListModel, QDir, QLockFile, QModelIndex, QPoint, QRect, QSize, QSortFilterProxyModel, QStandardPaths, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap, QShortcut, QTextCursor
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QMainWindow,
     QMessageBox, QPushButton, QSizePolicy, QSplitter, QStyledItemDelegate,
@@ -59,17 +60,16 @@ def transcript_html(rows, chat_name):
             target = 'receipt:' + quote(row['id'], safe='')
             info = f'<a href="{escape(target, quote=True)}" style="color:#16845d;text-decoration:underline;">{info}</a>'
         meta = stamp.strftime("%H:%M") + (" &nbsp;·&nbsp; " + info if info else "")
-        gap = '<td width="20%"></td>'
-        bubble = (
-            '<td width="80%">'
-            '<table width="100%" cellspacing="0" cellpadding="0">'
-            f'<tr><td align="{alignment}" style="color:#687d8a;font-size:9pt;padding-bottom:6px;">{escape(sender)}</td></tr>'
-            f'<tr><td bgcolor="{color}" style="padding:15px;">{body}</td></tr>'
-            f'<tr><td align="{alignment}" style="font-size:8pt;color:#8394a0;padding-top:6px;padding-bottom:18px;">{meta}</td></tr>'
-            '</table></td>'
-        )
+        # One two-column table per message, not a table inside another table.
+        # The blank column spans all rows so sender, bubble and receipt align.
+        gap = '<td rowspan="3" width="20%"></td>'
+        sender_cell = (f'<td width="80%" align="{alignment}" '
+                       f'style="color:#687d8a;font-size:9pt;padding-bottom:6px;">{escape(sender)}</td>')
         parts.append('<table width="100%" cellspacing="0" cellpadding="0"><tr>'
-                     + (gap + bubble if mine else bubble + gap) + '</tr></table>')
+                     + (gap + sender_cell if mine else sender_cell + gap)
+                     + f'</tr><tr><td bgcolor="{color}" style="padding:15px;">{body}</td></tr>'
+                     + f'<tr><td align="{alignment}" style="font-size:8pt;color:#8394a0;padding-top:6px;padding-bottom:18px;">{meta}</td></tr>'
+                     + '</table>')
     if not rows:
         parts.append('<p align="center" style="color:#84929f;">이 PC에 저장된 메시지가 없습니다.</p>')
     parts.append('</body></html>')
@@ -243,6 +243,8 @@ class HistoryWindow(QMainWindow):
         self.find_matches = []
         self.find_index = -1
         self.document_generation = 0
+        self.fonts_warmed = False
+        self.font_warmup_ms = None
         self.model = ChatModel(self)
         self.proxy = QSortFilterProxyModel(self)
         self.proxy.setSourceModel(self.model)
@@ -441,6 +443,36 @@ class HistoryWindow(QMainWindow):
                 self.total = 0
                 self.transcript.setPlainText("저장된 대화가 없습니다.")
         self.submit(job, done)
+        if self.busy and not self.fonts_warmed:
+            # The connection is already on the worker. Let the first window
+            # paint finish, then prepare fonts on the GUI thread, not in SQL's
+            # worker or by altering the visible transcript.
+            QTimer.singleShot(0, self.warm_transcript_fonts)
+
+    def warm_transcript_fonts(self):
+        if self.fonts_warmed or self.closing:
+            return
+        started = perf_counter()
+        document = QTextDocument()
+        document.setDefaultFont(QFont('Malgun Gothic', 11))
+        document.setTextWidth(600)
+        document.setHtml(
+            '<p>한글 대화 내용 日本語の会話 漢字かなカナ ABC 0123 🙌</p>'
+            '<p style="font-size:9pt;">발신자 名前</p>'
+            '<p style="font-size:8pt;">읽음 1명 既読 12:34</p>'
+            '<p style="font-style:italic;">전송 취소 送信取消</p>'
+        )
+        scale = self.devicePixelRatioF()
+        image = QImage(int(640 * scale), int(220 * scale), QImage.Format.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(scale)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        try:
+            document.drawContents(painter)
+        finally:
+            painter.end()
+        self.font_warmup_ms = (perf_counter() - started) * 1000
+        self.fonts_warmed = True
 
     def choose_chat(self, chat_id):
         for row, chat in enumerate(self.model.chats):

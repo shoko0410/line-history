@@ -13,7 +13,7 @@ from pathlib import Path
 
 import frida
 
-from line_history_lifecycle import TargetLease, reject_existing_agent
+from line_history_lifecycle import TargetLease, process_image_path, reject_existing_agent
 
 FRIDA_VERSION = '17.30.1'
 
@@ -37,6 +37,55 @@ WHERE EXISTS(SELECT 1 FROM _message m WHERE m._chatId=c._id)
 ORDER BY c._lastUpdatedTime DESC, c._id LIMIT 500 OFFSET
 """
 
+DISCOVERY_JS = r"""
+async function scanConnectionPointers(ranges, pattern, scanMemory=Memory.scan) {
+ const addresses=[];
+ const seen=new Set();
+ const chunk=8*1024*1024;
+ let rangeIndex=0,offset=0;
+ function next() {
+  while(rangeIndex<ranges.length) {
+   const range=ranges[rangeIndex];
+   if(offset>=range.size) {rangeIndex++;offset=0;continue;}
+   const start=offset;offset+=chunk;
+   return {base:range.base.add(start),size:Math.min(chunk+Process.pointerSize-1,range.size-start)};
+  }
+  return null;
+ }
+ function scan(base,size) {
+  return new Promise((resolve,reject)=>{
+   let failed=false;
+   try {
+    scanMemory(base,size,pattern,{
+     onMatch(address) {
+      const key=address.toString();
+      if(!seen.has(key)) {seen.add(key);addresses.push(address);}
+     },
+     onError() {failed=true;},
+     onComplete() {resolve(!failed);}
+    });
+   } catch(e) {reject(e);}
+  });
+ }
+ async function worker() {
+  let task;
+  while((task=next())!==null) {
+   if(await scan(task.base,task.size)) continue;
+   // Heap pages may disappear mid-scan. Retry only the failed chunk in
+   // smaller overlapping pieces; one stale page must not hide other handles.
+   const retry=1048576;
+   for(let off=0;off<task.size;off+=retry)
+    await scan(task.base.add(off),Math.min(retry+Process.pointerSize-1,task.size-off));
+  }
+ }
+ const workers=await Promise.allSettled(Array.from({length:4},worker));
+ const failure=workers.find(result=>result.status==='rejected');
+ if(failure) throw failure.reason;
+ return addresses;
+}
+"""
+
+
 AGENT = r"""
 const image=Process.getModuleByName('LINE.exe');
 const execAddress=image.base.add(0x188dbd0);
@@ -48,6 +97,7 @@ for(let i=0;i<signature.length;i++) {
 const execute=new NativeFunction(execAddress,'int',['pointer','pointer','pointer','pointer','pointer']);
 const freeError=new NativeFunction(image.base.add(0x1879ee0),'void',['pointer']);
 let connection=null;
+__DISCOVERY_JS__
 function literal(value) {
  if(typeof value!=='string' || value.length>256 || value.indexOf('\x00')>=0) throw Error('잘못된 조회 식별자');
  return "'"+value.replace(/'/g,"''")+"'";
@@ -81,26 +131,20 @@ function state(id) {
  return query(db(),"SELECT _unreadCount, _sendChatCheckedId, _firstUnreadId FROM _chat WHERE _id="+literal(id));
 }
 rpc.exports={
- connect() {
+ async connect() {
   const pattern=image.base.add(0x38e26a0).toMatchPattern();
-  const candidates=[];const seen=new Set();
-  for(const range of Process.enumerateRanges({protection:'rw-',coalesce:true}).filter(r=>!r.file)) {
-   for(let off=0;off<range.size;off+=1048576) {
-    let hits;
-    try {hits=Memory.scanSync(range.base.add(off),Math.min(1048576,range.size-off),pattern);}
-    catch(e) {continue;} // Heap pages can disappear while taking the scan.
-    for(const hit of hits) {
-     try {
-      const p=hit.address;
-      if(seen.has(p.toString()) || p.add(0x60).readU32()!==0xa029a697) continue;
-      seen.add(p.toString());
-      const tables=query(p,"SELECT name FROM sqlite_master WHERE type='table' AND name IN ('_chat','_contact','_message')");
-      if(tables.length!==3) continue;
-      const info=query(p,'SELECT MAX(_lastUpdatedTime) AS latest, COUNT(*) AS chats FROM _chat')[0];
-      candidates.push({p,latest:Number(info.latest||0),chats:Number(info.chats||0)});
-     } catch(e) { /* Other open SQLite handles aren't necessarily the chat DB. */ }
-    }
-   }
+  const candidates=[];
+  const ranges=Process.enumerateRanges({protection:'rw-',coalesce:true}).filter(r=>!r.file);
+  const addresses=await scanConnectionPointers(ranges,pattern);
+  // Only reads are parallel. Validate each handle and execute SQL serially.
+  for(const p of addresses) {
+   try {
+    if(p.add(0x60).readU32()!==0xa029a697) continue;
+    const tables=query(p,"SELECT name FROM sqlite_master WHERE type='table' AND name IN ('_chat','_contact','_message')");
+    if(tables.length!==3) continue;
+    const info=query(p,'SELECT MAX(_lastUpdatedTime) AS latest, COUNT(*) AS chats FROM _chat')[0];
+    candidates.push({p,latest:Number(info.latest||0),chats:Number(info.chats||0)});
+   } catch(e) { /* Other open SQLite handles aren't necessarily the chat DB. */ }
   }
   candidates.sort((a,b)=>b.latest-a.latest || b.chats-a.chats);
   if(!candidates.length) throw Error('로그인된 LINE 대화 데이터베이스를 찾지 못했습니다.');
@@ -140,7 +184,7 @@ rpc.exports={
    stateUnchanged:true,receiptHistory:receipt.length?receipt[0].history:null};
  }
 };
-""".replace('__CHAT_LIST_SQL__', CHAT_LIST_SQL)
+""".replace('__CHAT_LIST_SQL__', CHAT_LIST_SQL).replace('__DISCOVERY_JS__', DISCOVERY_JS)
 
 def receipt_ranges(raw):
     """Reproduce ChatReadCounter::init's inclusive message-ID ranges.
@@ -202,11 +246,11 @@ class LineHistory:
         if frida.__version__ != FRIDA_VERSION:
             raise RuntimeError(f'종료 안정성 수정이 포함된 frida {FRIDA_VERSION}이 필요합니다. 새 EXE를 실행하세요.')
         device = frida.get_local_device()
-        processes = [p for p in device.enumerate_processes(scope="full") if p.name.lower() == "line.exe"]
+        processes = [p for p in device.enumerate_processes() if p.name.lower() == "line.exe"]
         if len(processes) != 1:
             raise RuntimeError("로그인된 PC LINE 프로세스가 하나여야 합니다.")
         process = processes[0]
-        image = Path(process.parameters.get("path") or Path(os.environ["LOCALAPPDATA"]) / "LINE/bin/current/LINE.exe")
+        image = Path(process_image_path(process.pid))
         with image.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if digest != SUPPORTED_SHA256:

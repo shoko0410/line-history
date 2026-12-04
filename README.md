@@ -92,13 +92,19 @@ py -3.12 -m venv .venv
 
 의존성은 `frida==17.30.1`, `PySide6-Essentials==6.10.1`로 고정돼 있습니다. 다른 버전의 Frida가 설치돼 있으면 연결을 거부합니다.
 
+초기 연결은 전체 프로세스의 상세 정보 대신 LINE의 PID와 실행 파일 경로만 확인합니다. DB 연결 위치를 찾는 메모리 읽기는 최대 4개 작업으로 병렬 수행하고, 후보 검증과 SQL 조회는 직렬로 실행합니다. LINE의 메모리 크기에 따라 첫 연결에는 시간이 걸릴 수 있습니다. 계정 전환 후 오래된 DB를 선택하지 않도록 연결 주소나 대화 내용을 캐시하지 않습니다.
+
+말풍선 이력은 하나의 선택 가능한 문서로 표시합니다. 각 말풍선의 표를 중첩하지 않고 한 단계로 배치해 첫 본문 표시와 대화 전환 시 Qt의 레이아웃 계산량을 줄입니다.
+
+창을 먼저 표시하고 LINE 연결을 백그라운드에서 시작한 다음, GUI 스레드의 화면 밖 이미지에 한·일 문장을 그려 본문용 글꼴을 한 번 준비합니다. 샘플 문장은 대화 화면에 삽입하지 않습니다. 이 작업은 연결 대기 시간과 겹치도록 배치한 것이며, 전체 시작 시간 단축 폭은 환경에 따라 달라집니다.
+
 ## 테스트
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_line_chat_list.py test_line_find.py test_line_layout.py test_line_lifecycle.py test_line_receipts.py
+.\.venv\Scripts\python.exe -m unittest -v test_line_chat_list.py test_line_find.py test_line_layout.py test_line_lifecycle.py test_line_receipts.py test_line_discovery.py
 ```
 
-대화 목록 필터·이름 해석, 읽음 구간 및 사람 목록, Ctrl+F, 패널 폭·스크롤, 종료 순서와 중복 연결을 검사합니다. 자동 회귀 테스트는 실제 LINE에 연결하지 않습니다. 실제 계정으로 확인할 때는 앱 충돌과 개인정보 노출 위험을 별도로 고려해야 합니다.
+대화 목록 필터·이름 해석, 읽음 구간 및 사람 목록, Ctrl+F, 패널 폭·스크롤, 종료 순서와 중복 연결을 검사합니다. 병렬 탐색 테스트는 별도 임시 프로세스만 사용하고, 자동 회귀 테스트는 실제 LINE에 연결하지 않습니다. 실제 계정으로 확인할 때는 앱 충돌과 개인정보 노출 위험을 별도로 고려해야 합니다.
 
 ## EXE 빌드
 

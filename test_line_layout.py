@@ -1,6 +1,9 @@
 import unittest
+import threading
 from unittest.mock import patch
 
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -97,6 +100,86 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(self.window.messages[0]['id'], '90')
         bar = self.window.transcript.verticalScrollBar()
         self.assertEqual(bar.value(), bar.maximum())
+
+    def test_flat_transcript_keeps_cross_message_copy_and_receipt_clicks(self):
+        result = page(0, 2)
+        row = result['rows'][1]
+        row['readCount'] = 1
+        row['readers'] = [{'id': 'test-reader', 'name': 'Reader name'}]
+        self.render(result=result)
+        transcript = self.window.transcript
+        first = transcript.document().find('Message 0')
+        second = transcript.document().find('Message 1')
+        cursor = QTextCursor(first)
+        cursor.setPosition(second.selectionEnd(), QTextCursor.MoveMode.KeepAnchor)
+        transcript.setTextCursor(cursor)
+        transcript.setFocus()
+        QTest.keySequence(transcript, QKeySequence(QKeySequence.StandardKey.Copy))
+        copied = self.app.clipboard().text()
+        self.assertIn('Message 0', copied)
+        self.assertIn('Message 1', copied)
+        self.app.clipboard().clear()
+        receipt = transcript.document().find('읽음 1명')
+        self.assertFalse(receipt.isNull())
+        transcript.setTextCursor(receipt)
+        transcript.ensureCursorVisible()
+        self.app.processEvents()
+        receipt.setPosition(receipt.selectionStart() + 2)
+        point = transcript.cursorRect(receipt).center()
+        self.assertEqual(transcript.anchorAt(point), 'receipt:1')
+        QTest.mouseClick(transcript.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, point)
+        self.app.processEvents()
+        dialog = self.window.reader_dialog
+        self.assertIsNotNone(dialog)
+        self.assertTrue(dialog.isVisible())
+        self.assertIn('Reader name', dialog.reader_list.toPlainText())
+        dialog.accept()
+
+    def test_font_warmup_overlaps_connection_without_changing_visible_history(self):
+        entered, release = threading.Event(), threading.Event()
+        transcript = self.window.transcript
+        transcript.setPlainText('Keep selected history')
+        cursor = transcript.document().find('selected')
+        transcript.setTextCursor(cursor)
+        original = transcript.toHtml()
+        def connect():
+            entered.set()
+            release.wait(3)
+        self.window.backend.connect = connect
+        self.window.backend.chats = lambda: []
+        try:
+            self.window.connect_line()
+            self.assertTrue(entered.wait(1))
+            for _ in range(100):
+                self.app.processEvents()
+                if self.window.fonts_warmed:
+                    break
+                QTest.qWait(10)
+            self.assertTrue(self.window.fonts_warmed)
+            self.assertTrue(self.window.busy)
+            self.assertEqual(transcript.toHtml(), original)
+            self.assertEqual(transcript.textCursor().selectedText(), 'selected')
+            elapsed = self.window.font_warmup_ms
+            self.window.warm_transcript_fonts()
+            self.assertEqual(self.window.font_warmup_ms, elapsed)
+        finally:
+            release.set()
+        for _ in range(100):
+            self.app.processEvents()
+            if not self.window.busy:
+                break
+            QTest.qWait(10)
+        self.assertFalse(self.window.busy)
+
+    def test_font_warmup_is_skipped_during_shutdown(self):
+        self.window.closing = True
+        try:
+            self.window.warm_transcript_fonts()
+            self.assertFalse(self.window.fonts_warmed)
+            self.assertIsNone(self.window.font_warmup_ms)
+        finally:
+            self.window.closing = False
 
 
 if __name__ == '__main__':
