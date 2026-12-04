@@ -1,5 +1,6 @@
 import unittest
 import threading
+from datetime import datetime
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
@@ -44,6 +45,21 @@ class LayoutTests(unittest.TestCase):
         self.window.selected_id = chat_id
         self.window.show_history(chat_id, result or page(30), older)
         QTest.qWait(60)
+
+    def test_korean_date_renders_with_restrictive_locale(self):
+        class RestrictedDatetime(datetime):
+            def strftime(self, format):
+                format.encode('ascii')
+                return super().strftime(format)
+
+        result = page(0, 1)
+        result['rows'][0]['time'] = int(datetime(2026, 1, 2, 13, 45).timestamp() * 1000)
+        with patch('line_history_gui.datetime', RestrictedDatetime):
+            self.render(result=result)
+        text = self.window.transcript.toPlainText()
+        self.assertIn('2026년 01월 02일', text)
+        self.assertIn('13:45', text)
+        self.assertIn('Message 0', text)
 
     def test_new_document_and_refresh_start_at_latest_message(self):
         self.render()

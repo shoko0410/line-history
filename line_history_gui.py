@@ -44,7 +44,7 @@ def transcript_html(rows, chat_name):
     day = None
     for row in rows:
         stamp = datetime.fromtimestamp(row["time"] / 1000)
-        date = stamp.strftime("%Y년 %m월 %d일")
+        date = f"{stamp.year:04d}년 {stamp.month:02d}월 {stamp.day:02d}일"
         if day != date:
             parts.append(f'<p align="center" style="color:#84929f;font-size:9pt;margin-top:24px;margin-bottom:20px;">{date}</p>')
             day = date
