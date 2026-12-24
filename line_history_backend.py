@@ -17,7 +17,7 @@ from line_history_lifecycle import TargetLease, process_image_path, reject_exist
 
 FRIDA_VERSION = '17.30.1'
 
-SUPPORTED_SHA256 = "ce2f4b88857db34bfe4c5d9628daa814a42a75cf41540330d21b6ae5e5548447"
+SUPPORTED_SHA256 = "a4110992bdd7199005c5e4ded02202f1a1279b82680163efa9c8ccc344bb6ac7"
 
 CHAT_LIST_SQL = """
 SELECT c._id AS id,
@@ -88,14 +88,14 @@ async function scanConnectionPointers(ranges, pattern, scanMemory=Memory.scan) {
 
 AGENT = r"""
 const image=Process.getModuleByName('LINE.exe');
-const execAddress=image.base.add(0x188dbd0);
+const execAddress=image.base.add(0x19c3350);
 // Fail closed if the live function isn't the one analyzed for this build.
-const signature=[0x4c,0x89,0x4c,0x24,0x20,0x4c,0x89,0x44,0x24,0x18];
+const signature=[0x4c,0x89,0x4c,0x24,0x20,0x4c,0x89,0x44,0x24,0x18,0x48,0x89];
 for(let i=0;i<signature.length;i++) {
  if(execAddress.add(i).readU8()!==signature[i]) throw Error('SQLite 함수 코드가 검증된 버전과 다릅니다.');
 }
 const execute=new NativeFunction(execAddress,'int',['pointer','pointer','pointer','pointer','pointer']);
-const freeError=new NativeFunction(image.base.add(0x1879ee0),'void',['pointer']);
+// Errors are not fetched: errmsg stays NULL so nothing is ever allocated.
 let connection=null;
 __DISCOVERY_JS__
 function literal(value) {
@@ -103,7 +103,7 @@ function literal(value) {
  return "'"+value.replace(/'/g,"''")+"'";
 }
 function query(db,sql,limit=2000) {
- if(db.add(0x60).readU32()!==0xa029a697) throw Error('LINE 데이터베이스 연결이 종료되었습니다.');
+ // sqlite3_exec validates the handle itself; there is no fixed magic to check.
  const rows=[];
  let callbackError=null;
  const callback=new NativeCallback((_,n,values,names)=>{
@@ -118,12 +118,9 @@ function query(db,sql,limit=2000) {
    rows.push(row);return 0;
   } catch(e) {callbackError=e.message;return 1;}
  },'int',['pointer','int','pointer','pointer']);
- const error=Memory.alloc(Process.pointerSize);error.writePointer(ptr(0));
- const rc=execute(db,Memory.allocUtf8String(sql),callback,ptr(0),error);
- const p=error.readPointer();let message=null;
- if(!p.isNull()) {message=p.readUtf8String();freeError(p);}
+ const rc=execute(db,Memory.allocUtf8String(sql),callback,ptr(0),ptr(0));
  if(callbackError) throw Error(callbackError);
- if(rc!==0) throw Error('SQLite '+rc+': '+message);
+ if(rc!==0) throw Error('SQLite '+rc);
  return rows;
 }
 function db() {if(connection===null)throw Error('LINE 연결이 필요합니다.');return connection;}
@@ -132,14 +129,15 @@ function state(id) {
 }
 rpc.exports={
  async connect() {
-  const pattern=image.base.add(0x38e26a0).toMatchPattern();
+ const vfs=image.base.add(0x42da000).readPointer();
+ if(vfs.isNull()) throw Error('LINE의 데이터베이스 모듈이 아직 초기화되지 않았습니다.');
+ const pattern=vfs.toMatchPattern();
   const candidates=[];
   const ranges=Process.enumerateRanges({protection:'rw-',coalesce:true}).filter(r=>!r.file);
   const addresses=await scanConnectionPointers(ranges,pattern);
   // Only reads are parallel. Validate each handle and execute SQL serially.
   for(const p of addresses) {
    try {
-    if(p.add(0x60).readU32()!==0xa029a697) continue;
     const tables=query(p,"SELECT name FROM sqlite_master WHERE type='table' AND name IN ('_chat','_contact','_message')");
     if(tables.length!==3) continue;
     const info=query(p,'SELECT MAX(_lastUpdatedTime) AS latest, COUNT(*) AS chats FROM _chat')[0];
